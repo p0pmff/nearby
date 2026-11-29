@@ -1,6 +1,5 @@
 -- Nearby: Supabase schema. Replaces firestore.rules.
 -- Run once in the Supabase SQL editor, or let the "Deploy Supabase schema" workflow push it.
--- The owner email is written here, in src/main.js and in src/owner.js.
 
 create schema if not exists private;
 grant usage on schema private to authenticated;
@@ -108,16 +107,6 @@ create table public.broadcasts (
 
 -- ------------------------------------------------------ private helpers
 -- Security definer so policies can look at other rows without recursion.
-
-create function private.is_owner() returns boolean
-language sql stable security definer set search_path = '' as $$
-  select exists (
-    select 1 from auth.users u
-    where u.id = auth.uid()
-      and lower(u.email) = 'ytvas68@gmail.com'
-      and u.email_confirmed_at is not null
-  );
-$$;
 
 create function private.is_banned(p_uid uuid) returns boolean
 language sql stable security definer set search_path = '' as $$
@@ -267,37 +256,10 @@ begin
     where (user_id = auth.uid() and friend_id = p_uid) or (user_id = p_uid and friend_id = auth.uid());
 end $$;
 
--- Owner panel: every account with its friend count, last location time and active ban.
-create function public.owner_overview() returns jsonb
-language plpgsql stable security definer set search_path = '' as $$
-declare res jsonb;
-begin
-  if not private.is_owner() then raise exception 'Not authorized'; end if;
-  select jsonb_build_object(
-    'places', (select count(*) from public.places),
-    'users', coalesce(jsonb_agg(jsonb_build_object(
-      'uid', p.id,
-      'name', p.name,
-      'username', coalesce(p.username, ''),
-      'email', coalesce(p.email, ''),
-      'created', (extract(epoch from p.created) * 1000)::bigint,
-      'seen', coalesce(p.seen, 0),
-      'onboarded', p.onboarded,
-      'friends', (select count(*) from public.friends f where f.user_id = p.id),
-      'last', coalesce((select l.ts from public.locations l where l.user_id = p.id), 0),
-      'ban', (select jsonb_build_object('until', b.until, 'reason', coalesce(b.reason, ''))
-              from public.bans b
-              where b.user_id = p.id and (b.until is null or b.until > (extract(epoch from now()) * 1000)::bigint))
-    ) order by p.created desc), '[]'::jsonb)
-  ) into res
-  from public.profiles p;
-  return res;
-end $$;
-
 revoke execute on all functions in schema public from public, anon;
 grant execute on function
   public.ensure_profile(), public.add_friend_by_code(text), public.send_request(text),
-  public.accept_request(uuid), public.remove_friend(uuid), public.owner_overview()
+  public.accept_request(uuid), public.remove_friend(uuid)
   to authenticated;
 
 -- ---------------------------------------------------- privileges + RLS
@@ -319,7 +281,7 @@ grant select on public.profiles to authenticated;
 grant update (name, username, color, onboarded, sharing, discoverable, notify_move, history_share, seen)
   on public.profiles to authenticated;
 create policy profiles_select on public.profiles for select to authenticated
-  using (private.is_owner() or (private.ok() and (id = auth.uid() or private.is_friend(id))));
+  using (private.ok() and (id = auth.uid() or private.is_friend(id)));
 create policy profiles_update on public.profiles for update to authenticated
   using (private.ok() and id = auth.uid()) with check (private.ok() and id = auth.uid());
 
@@ -327,14 +289,14 @@ create policy profiles_update on public.profiles for update to authenticated
 grant select on public.friends to authenticated;
 grant update (share) on public.friends to authenticated;
 create policy friends_select on public.friends for select to authenticated
-  using (private.is_owner() or (private.ok() and (user_id = auth.uid() or friend_id = auth.uid())));
+  using (private.ok() and (user_id = auth.uid() or friend_id = auth.uid()));
 create policy friends_update on public.friends for update to authenticated
   using (private.ok() and user_id = auth.uid()) with check (private.ok() and user_id = auth.uid());
 
 -- places
 grant select, insert, update, delete on public.places to authenticated;
 create policy places_select on public.places for select to authenticated
-  using (private.is_owner() or (private.ok() and user_id = auth.uid()));
+  using (private.ok() and user_id = auth.uid());
 create policy places_insert on public.places for insert to authenticated
   with check (private.ok() and user_id = auth.uid());
 create policy places_update on public.places for update to authenticated
@@ -361,15 +323,13 @@ create policy history_delete on public.history for delete to authenticated
   using (private.ok() and user_id = auth.uid());
 
 -- locations
-grant select, insert, update, delete on public.locations to authenticated;
+grant select, insert, update on public.locations to authenticated;
 create policy locations_select on public.locations for select to authenticated
-  using (private.is_owner() or (private.ok() and (user_id = auth.uid() or private.sees(user_id))));
+  using (private.ok() and (user_id = auth.uid() or private.sees(user_id)));
 create policy locations_insert on public.locations for insert to authenticated
   with check (private.ok() and user_id = auth.uid());
 create policy locations_update on public.locations for update to authenticated
   using (private.ok() and user_id = auth.uid()) with check (private.ok() and user_id = auth.uid());
-create policy locations_delete on public.locations for delete to authenticated
-  using (private.is_owner());
 
 -- requests: created only by send_request(), accepted only by accept_request()
 grant select, delete on public.requests to authenticated;
@@ -378,25 +338,15 @@ create policy requests_select on public.requests for select to authenticated
 create policy requests_delete on public.requests for delete to authenticated
   using (private.ok() and (from_id = auth.uid() or to_id = auth.uid()));
 
--- bans: readable by the banned person (so a banned app can show the screen) and the owner
-grant select, insert, update, delete on public.bans to authenticated;
+-- bans: readable by the banned person (so a banned app can show the screen); written from the dashboard only
+grant select on public.bans to authenticated;
 create policy bans_select on public.bans for select to authenticated
-  using (auth.uid() is not null and (user_id = auth.uid() or private.is_owner()));
-create policy bans_insert on public.bans for insert to authenticated
-  with check (private.is_owner() and user_id <> auth.uid());
-create policy bans_update on public.bans for update to authenticated
-  using (private.is_owner() and user_id <> auth.uid()) with check (private.is_owner() and user_id <> auth.uid());
-create policy bans_delete on public.bans for delete to authenticated
-  using (private.is_owner());
+  using (auth.uid() is not null and user_id = auth.uid());
 
 -- broadcasts
-grant select, insert, delete on public.broadcasts to authenticated;
+grant select on public.broadcasts to authenticated;
 create policy broadcasts_select on public.broadcasts for select to authenticated
   using (private.ok());
-create policy broadcasts_insert on public.broadcasts for insert to authenticated
-  with check (private.is_owner());
-create policy broadcasts_delete on public.broadcasts for delete to authenticated
-  using (private.is_owner());
 
 -- --------------------------------------------------------- realtime
 
