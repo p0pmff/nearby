@@ -22,7 +22,6 @@ jobs:
       - run: npm install --no-audit --no-fund
       - run: node scripts/check-config.mjs
       - run: npm run build
-      - run: rm -f www/owner.html www/owner.js
       - run: |
           VER=$(node -p "require('./package.json').version")
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then VER="${GITHUB_REF_NAME#v}"; fi
